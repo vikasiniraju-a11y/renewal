@@ -1,0 +1,185 @@
+# Renewal Sentinel — API Contracts (OpenAPI 3.1 style summary)
+openapi: 3.1.0
+info:
+  title: Renewal Sentinel API
+  version: 1.0.0
+  description: >
+    REST API backing the dashboard and integrations. All endpoints require
+    OIDC bearer auth; roles enforced per endpoint. All mutating endpoints
+    are idempotent (Idempotency-Key header) and fully audited.
+
+security:
+  - oidc: []
+
+paths:
+
+  /v1/assets:
+    get:
+      summary: List tracked assets
+      parameters:
+        - { name: class, in: query, schema: { enum: [ssl_cert, domain, api_key, contract, license] } }
+        - { name: owner, in: query, schema: { type: string } }
+        - { name: team, in: query, schema: { type: string } }
+        - { name: expiring_within_days, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: status, in: query, schema: { enum: [ok, warning, urgent, critical, expired, unowned] } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+      responses:
+        "200": { description: Paged asset list, $ref: "#/components/schemas/AssetPage" }
+      x-roles: [viewer, owner, approver, admin]
+    post:
+      summary: Onboard a new asset (WF-06)
+      requestBody: { $ref: "#/components/schemas/AssetCreate" }
+      responses:
+        "201": { description: Created }
+        "422": { description: Validation error (missing owner/expiry source) }
+      x-roles: [owner, admin]
+
+  /v1/assets/{assetId}:
+    get:
+      summary: Asset detail incl. history and open alerts
+      responses: { "200": { $ref: "#/components/schemas/AssetDetail" } }
+      x-roles: [viewer, owner, approver, admin]
+    patch:
+      summary: Update metadata (owner, criticality, thresholds) — never expiry facts
+      x-roles: [owner, admin]
+
+  /v1/alerts:
+    get:
+      summary: Alert inbox
+      parameters:
+        - { name: tier, in: query, schema: { enum: [INFO, WARNING, URGENT, CRITICAL, SECURITY] } }
+        - { name: state, in: query, schema: { enum: [open, acknowledged, resolved, escalated] } }
+      x-roles: [viewer, owner, approver, admin]
+
+  /v1/alerts/{alertId}/acknowledge:
+    post:
+      summary: Acknowledge an alert (owner identity recorded; no auto-ack)
+      responses: { "200": { description: Acknowledged } }
+      x-roles: [owner, admin]
+
+  /v1/actions:
+    post:
+      summary: Agent-drafted action submitted for risk gating
+      requestBody: { $ref: "#/components/schemas/ActionDraft" }
+      description: >
+        Actions carry a risk_class. low → executes after validation.
+        medium/high → enters approvals queue; never executes without approval.
+      x-roles: [agent-service]
+
+  /v1/approvals:
+    get:
+      summary: Pending approvals queue for the caller
+      x-roles: [owner, approver, admin]
+
+  /v1/approvals/{approvalId}/decision:
+    post:
+      summary: Approve or reject a pending action
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { enum: [approve, reject] }
+                comment: { type: string }
+      responses:
+        "200": { description: Decision recorded; approved actions dispatched to executor }
+      x-roles: [owner, approver, admin]   # approver must differ from action initiator
+
+  /v1/forecast/costs:
+    get:
+      summary: 12-month renewal cost forecast
+      x-roles: [finance_read, admin]
+
+  /v1/reports/audit:
+    get:
+      summary: Immutable audit trail export (CSV/JSON)
+      x-roles: [admin]
+
+  /v1/webhooks/contract-uploaded:
+    post:
+      summary: Inbound webhook — new contract document available for ingestion
+      security: [{ hmacSignature: [] }]
+
+components:
+  schemas:
+
+    Asset:
+      type: object
+      required: [id, class, identifier, expiry_date, owner, criticality, status]
+      properties:
+        id:           { type: string, format: uuid }
+        class:        { enum: [ssl_cert, domain, api_key, contract, license] }
+        identifier:   { type: string, description: "FQDN, domain, masked key id (…a1b2), contract ref" }
+        expiry_date:  { type: string, format: date }
+        days_remaining: { type: integer }
+        owner:        { type: string, description: "email or team handle" }
+        team:         { type: string }
+        criticality:  { enum: [low, medium, high, critical] }
+        status:       { enum: [ok, warning, urgent, critical, expired, unowned] }
+        auto_renew:   { type: boolean, nullable: true }
+        annual_cost:  { type: number, nullable: true, description: "finance_read only" }
+        source:       { type: string, description: "collector id that owns this record" }
+        last_synced_at: { type: string, format: date-time }
+
+    AssetCreate:
+      allOf:
+        - $ref: "#/components/schemas/Asset"
+      description: "id, status, days_remaining are server-assigned; owner mandatory"
+
+    AssetDetail:
+      allOf:
+        - $ref: "#/components/schemas/Asset"
+      properties:
+        history: { type: array, items: { $ref: "#/components/schemas/AuditEvent" } }
+        open_alerts: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+
+    Alert:
+      type: object
+      required: [id, asset_id, tier, state, created_at]
+      properties:
+        id:        { type: string, format: uuid }
+        asset_id:  { type: string, format: uuid }
+        tier:      { enum: [INFO, WARNING, URGENT, CRITICAL, SECURITY] }
+        state:     { enum: [open, acknowledged, resolved, escalated] }
+        message:   { type: string }
+        created_at: { type: string, format: date-time }
+        acknowledged_by: { type: string, nullable: true }
+
+    ActionDraft:
+      type: object
+      required: [asset_id, action_type, risk_class, plan, dry_run_result]
+      properties:
+        asset_id:    { type: string, format: uuid }
+        action_type: { enum: [renew_cert, submit_domain_renewal, rotation_runbook, contract_decision_task, create_ticket] }
+        risk_class:  { enum: [low, medium, high] }
+        plan:        { type: string, description: "human-readable plan; validated against action schema" }
+        dry_run_result: { type: string }
+        rollback:    { type: string, nullable: true }
+
+    AssetPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Asset" } }
+        total: { type: integer }
+        page:  { type: integer }
+
+    AuditEvent:
+      type: object
+      required: [timestamp, actor, event, detail]
+      properties:
+        timestamp: { type: string, format: date-time }
+        actor:     { type: string, description: "user email or 'renewal-sentinel'" }
+        event:     { type: string }
+        detail:    { type: object }
+
+  securitySchemes:
+    oidc: { type: openIdConnect, openIdConnectUrl: https://sso.example.com/.well-known/openid-configuration }
+    hmacSignature: { type: apiKey, in: header, name: X-Signature }
+
+conventions:
+  errors: RFC 9457 problem+json
+  pagination: page/pageSize, max 200
+  rate_limits: 60 req/min per user; 600 req/min per service
+  never_returned: [secret payloads, private keys, full API key values, registrar credentials]

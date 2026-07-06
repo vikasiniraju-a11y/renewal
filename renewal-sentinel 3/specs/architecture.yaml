@@ -1,0 +1,84 @@
+# Renewal Sentinel — Architecture Specification
+agent:
+  name: renewal-sentinel
+  version: 1.0.0
+  pattern: single-orchestrator-with-skills   # one agent, modular skills loaded on demand
+  runtime: containerised (Cloud Run / ECS Fargate)
+  llm:
+    provider: anthropic
+    model: claude-sonnet-4-6
+    usage:
+      - alert summarisation and owner-facing explanations
+      - contract clause extraction and summarisation
+      - renewal plan drafting
+    guardrails:
+      - no secret material ever enters model context
+      - model output for actions must conform to action-schema (validated before execution)
+
+layers:
+  ingestion:
+    description: Scheduled collectors that populate the asset inventory
+    collectors:
+      - id: cert-scanner
+        source: TLS endpoint probes + ACM/GCP Certificate Manager APIs
+        schedule: "0 */6 * * *"        # every 6 hours
+      - id: domain-sync
+        source: Registrar APIs (Cloudflare, GoDaddy, AWS Route53 Domains) + WHOIS fallback
+        schedule: "0 2 * * *"          # daily 02:00 SGT
+      - id: key-metadata-sync
+        source: GCP Secret Manager / AWS Secrets Manager / HashiCorp Vault (metadata only)
+        schedule: "0 3 * * *"
+      - id: contract-ingest
+        source: Contract repository (Google Drive folder / SharePoint) + procurement system API
+        schedule: "0 4 * * 1"          # weekly, plus on-upload webhook
+
+  core:
+    inventory_store:
+      type: PostgreSQL (Cloud SQL)
+      tables: [assets, owners, alerts, actions, approvals, audit_log, policies]
+      notes: system of record; append-only audit_log
+    policy_engine:
+      description: Evaluates expiry horizons, rotation policies, notice periods
+      config: policies stored as versioned YAML in repo, loaded at runtime
+    alerting:
+      tiers: [INFO, WARNING, URGENT, CRITICAL, SECURITY]
+      thresholds_days:
+        default: [90, 60, 30, 14, 7, 1]
+        overridable_per: [asset_class, criticality, individual_asset]
+      channels: [dashboard, slack, email, pagerduty]
+      escalation:
+        unacknowledged_after_hours: 48
+        escalate_to: owner_manager
+    action_engine:
+      risk_classes:
+        low:    { examples: [draft ACME renewal for staging cert], approval: none, audit: full }
+        medium: { examples: [submit registrar renewal order, renew prod cert], approval: single_owner }
+        high:   { examples: [API key rotation plan execution, contract decision], approval: owner_plus_manager }
+      execution: sandboxed workers, idempotent, dry-run supported
+
+  presentation:
+    dashboard:
+      type: React SPA (read-only views + approval actions)
+      auth: SSO (OIDC) with RBAC roles [viewer, owner, approver, admin, finance_read]
+      views: [heatmap, calendar, asset_detail, alerts_inbox, approvals_queue, cost_forecast, audit_trail]
+    api:
+      type: REST (OpenAPI 3.1)  # see api_contracts.yaml
+      auth: OIDC bearer tokens; service-to-service via workload identity
+
+security:
+  secrets: environment / secret manager references only — never in prompts, code, or DB
+  network: egress allow-list to registrar/cloud/provider APIs only
+  data_classification:
+    - contract cost data: confidential (finance_read)
+    - key identifiers: masked (last 4 chars)
+  audit: every read of contract docs and every action logged immutably
+
+observability:
+  metrics: [assets_tracked, alerts_open, sla_ack_rate, expirations_prevented, action_success_rate]
+  logging: structured JSON to central log sink
+  tracing: OpenTelemetry on collectors and action engine
+
+non_functional:
+  availability_target: 99.5%
+  data_freshness: "< 24h all asset classes; < 6h certificates"
+  scale: up to 10,000 tracked assets
